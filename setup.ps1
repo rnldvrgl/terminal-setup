@@ -421,30 +421,9 @@ function Install-DevTools($keys) {
 }
 
 function Show-DevPicker {
-    $on = @{}
-    while ($true) {
-        Show-Header
-        Write-Host '  Developer tools  (type numbers to select, e.g. 1 4 9)' -ForegroundColor White
-        $group = ''
-        for ($i = 0; $i -lt $DevTools.Count; $i++) {
-            $d = $DevTools[$i]
-            if ($d.Group -ne $group) { $group = $d.Group; Write-Host "`n   $group" -ForegroundColor Cyan }
-            if ($on[$d.Key]) { $mark = '[x]'; $color = 'Green' } else { $mark = '[ ]'; $color = 'Gray' }
-            Write-Host ("  {0,2}  {1} {2}" -f ($i + 1), $mark, $d.Name) -ForegroundColor $color
-        }
-        Write-Host "`n   [N] Select none   [I] Install selected   [0] Back`n" -ForegroundColor Cyan
-        $choice = (Read-Host '  Choice').Trim()
-        if ($choice -eq '0') { return }
-        if ($choice -eq 'n') { $on = @{}; continue }
-        if ($choice -eq 'i') {
-            $keys = @($DevTools | Where-Object { $on[$_.Key] } | ForEach-Object { $_.Key })
-            if (-not $keys.Count) { continue }
-            Show-Header; $script:failed = @(); Install-DevTools $keys; Wait-Key; return
-        }
-        foreach ($n in ($choice -split '[\s,]+')) {
-            if ($n -match '^\d{1,2}$' -and [int]$n -ge 1 -and [int]$n -le $DevTools.Count) { $k = $DevTools[[int]$n - 1].Key; $on[$k] = -not $on[$k] }
-        }
-    }
+    $keys = Select-Items 'Developer tools' $DevTools
+    if (-not $keys) { return }
+    Show-Header; $script:failed = @(); Install-DevTools $keys; Wait-Key
 }
 
 # ============================================================== PATH repair
@@ -664,33 +643,107 @@ function Wait-Key {
     [void]$Host.UI.RawUI.ReadKey('NoEcho,IncludeKeyDown')
 }
 
-function Show-ComponentPicker {
-    $on = @{}; foreach ($c in $Components) { $on[$c.Key] = $true }
+# ---- checkbox list, shared by the component and developer tools menus
+function Test-MenuConsole { return $Host.Name -eq 'ConsoleHost' -and -not [Console]::IsInputRedirected -and -not [Console]::IsOutputRedirected }
+function Read-MenuKey { return [Console]::ReadKey($true).Key }
+
+# Items need Key and Name; Group is optional. Returns the chosen keys, or nothing if cancelled.
+function Select-Items($title, $items, [switch]$AllOn) {
+    $on = @{}
+    foreach ($item in $items) { $on[$item.Key] = [bool]$AllOn }
+    if (-not (Test-MenuConsole)) { return Select-ByNumber $title $items $on }
+
+    # rows = group headings plus items, so long lists can scroll
+    $rows = @(); $rowOf = @(); $group = ''
+    for ($i = 0; $i -lt $items.Count; $i++) {
+        if ($items[$i].Group -and $items[$i].Group -ne $group) { $group = $items[$i].Group; $rows += @{ Text = $group; Item = -1 } }
+        $rowOf += $rows.Count
+        $rows += @{ Text = $items[$i].Name; Item = $i }
+    }
+    $current = 0; $top = 0; $size = ''; $note = ''
+    try { [Console]::CursorVisible = $false } catch { }
+    try {
+        while ($true) {
+            $width = [Console]::WindowWidth - 1
+            $height = [Console]::WindowHeight
+            if ($size -ne "$width x $height") {
+                $size = "$width x $height"
+                Show-Header
+                Write-Host "  $title" -ForegroundColor White
+                Write-Host '  Up/Down move   Space check/uncheck   A all   N none   Enter install   Esc back'.PadRight($width).Substring(0, $width) -ForegroundColor DarkGray
+                $listTop = [Console]::CursorTop
+            }
+            $view = [Math]::Max(3, [Math]::Min($rows.Count, $height - $listTop - 3))
+            $first = $rowOf[$current]
+            if ($first -gt 0 -and $rows[$first - 1].Item -lt 0) { $first-- }   # keep the group heading visible
+            if ($first -lt $top) { $top = $first }
+            if ($rowOf[$current] -ge $top + $view) { $top = $rowOf[$current] - $view + 1 }
+            $top = [Math]::Max(0, [Math]::Min($top, $rows.Count - $view))
+
+            [Console]::SetCursorPosition(0, $listTop)
+            for ($line = $top; $line -lt $top + $view; $line++) {
+                $row = $rows[$line]
+                if ($row.Item -lt 0) { $text = "   $($row.Text)"; $color = 'Cyan' }
+                else {
+                    $checked = $on[$items[$row.Item].Key]
+                    $pointer = if ($row.Item -eq $current) { '>' } else { ' ' }
+                    $mark = if ($checked) { '[x]' } else { '[ ]' }
+                    $text = "  $pointer $mark $($row.Text)"
+                    $color = if ($row.Item -eq $current) { 'White' } elseif ($checked) { 'Green' } else { 'Gray' }
+                }
+                Write-Host $text.PadRight($width).Substring(0, $width) -ForegroundColor $color
+            }
+            $count = @($items | Where-Object { $on[$_.Key] }).Count
+            $more = if ($rows.Count -gt $view) { "   (scroll for more: $($current + 1) of $($items.Count))" } else { '' }
+            Write-Host "  $count selected$more   $note".PadRight($width).Substring(0, $width) -ForegroundColor Yellow -NoNewline
+            $note = ''
+
+            switch ("$(Read-MenuKey)") {
+                'UpArrow'   { $current = ($current + $items.Count - 1) % $items.Count }
+                'DownArrow' { $current = ($current + 1) % $items.Count }
+                'Home'      { $current = 0 }
+                'End'       { $current = $items.Count - 1 }
+                'Spacebar'  { $k = $items[$current].Key; $on[$k] = -not $on[$k] }
+                'A'         { foreach ($item in $items) { $on[$item.Key] = $true } }
+                'N'         { foreach ($item in $items) { $on[$item.Key] = $false } }
+                'Escape'    { return }
+                'Enter'     {
+                    if ($count) { return @($items | Where-Object { $on[$_.Key] } | ForEach-Object { $_.Key }) }
+                    $note = 'Nothing selected: press Space to check an item'
+                }
+            }
+        }
+    } finally { try { [Console]::CursorVisible = $true } catch { }; Write-Host '' }
+}
+
+# Fallback for hosts without arrow-key support, such as PowerShell ISE.
+function Select-ByNumber($title, $items, $on) {
     while ($true) {
         Show-Header
-        Write-Host '  Choose components  (type a number to toggle)' -ForegroundColor White
-        Write-Host ''
-        for ($i = 0; $i -lt $Components.Count; $i++) {
-            $c = $Components[$i]
-            if ($on[$c.Key]) { $mark = '[x]'; $color = 'Green' } else { $mark = '[ ]'; $color = 'DarkGray' }
-            Write-Host ("  {0,2}  {1} {2}" -f ($i + 1), $mark, $c.Name) -ForegroundColor $color
+        Write-Host "  $title  (type numbers to check/uncheck, e.g. 1 4)`n" -ForegroundColor White
+        for ($i = 0; $i -lt $items.Count; $i++) {
+            $mark = if ($on[$items[$i].Key]) { '[x]' } else { '[ ]' }
+            Write-Host ("  {0,2}  {1} {2}" -f ($i + 1), $mark, $items[$i].Name)
         }
-        Write-Host ''
-        Write-Host '   [A] Select all   [N] Select none   [I] Install selected   [0] Back' -ForegroundColor Cyan
-        Write-Host ''
-        $choice = (Read-Host '  Choice').Trim().ToUpper()
-        switch -Regex ($choice) {
-            '^[1-9]\d?$' { $idx = [int]$choice - 1; if ($idx -lt $Components.Count) { $k = $Components[$idx].Key; $on[$k] = -not $on[$k] } }
-            '^A$'     { foreach ($c in $Components) { $on[$c.Key] = $true } }
-            '^N$'     { foreach ($c in $Components) { $on[$c.Key] = $false } }
-            '^I$'     {
-                $sel = @($Components | Where-Object { $on[$_.Key] })
-                if ($sel.Count -eq 0) { continue }
-                Show-Header; Invoke-Components $sel; Wait-Key; return
-            }
-            '^0$'     { return }
+        Write-Host "`n   [A] All   [N] None   [I] Install selected   [0] Back`n" -ForegroundColor Cyan
+        $choice = (Read-Host '  Choice').Trim()
+        if ($choice -eq '0') { return }
+        if ($choice -eq 'a' -or $choice -eq 'n') { foreach ($item in $items) { $on[$item.Key] = $choice -eq 'a' }; continue }
+        if ($choice -eq 'i') {
+            $keys = @($items | Where-Object { $on[$_.Key] } | ForEach-Object { $_.Key })
+            if ($keys.Count) { return $keys }
+            continue
+        }
+        foreach ($n in ($choice -split '[\s,]+')) {
+            if ($n -match '^\d{1,2}$' -and [int]$n -ge 1 -and [int]$n -le $items.Count) { $k = $items[[int]$n - 1].Key; $on[$k] = -not $on[$k] }
         }
     }
+}
+
+function Show-ComponentPicker {
+    $keys = Select-Items 'Choose components' $Components -AllOn
+    if (-not $keys) { return }
+    Show-Header; Invoke-Components @($Components | Where-Object { $keys -contains $_.Key }); Wait-Key
 }
 
 function Show-Menu {

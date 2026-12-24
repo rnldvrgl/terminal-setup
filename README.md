@@ -35,6 +35,8 @@ irm https://raw.githubusercontent.com/rnldvrgl/terminal-setup/main/install.ps1 |
 5. Click **Yes** on the Windows permission (UAC) prompts. They appear for app installs and the font.
 6. When it says **All done**, close every Windows Terminal window (also check Task Manager) and open it again.
 
+In checkbox lists, use **Up/Down** to move, **Space** to check or uncheck, **Enter** to install and **Esc** to go back.
+
 The command downloads the latest version of this repo to a temporary folder and runs `setup.ps1` from it.
 You can read both scripts here before running them.
 
