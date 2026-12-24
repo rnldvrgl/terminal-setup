@@ -166,7 +166,6 @@
                 "name": "Command Prompt"
             },
             {
-                "elevate": true,
                 "font": 
                 {
                     "face": "JetBrainsMono NFM",

@@ -20,6 +20,7 @@ param(
     [string]$Browser = 'Ask',   # main browser; with -All, 'Ask' means skip so nothing waits for input
     [switch]$Tailscale,   # install Tailscale without asking
     [switch]$Bitwarden,   # install Bitwarden without asking
+    [switch]$Check,       # health check only, changes nothing
     [switch]$Export       # copy this PC's configs into .\config and exit
 )
 
@@ -72,20 +73,20 @@ function Copy-WithBackup($source, $dest) {
 
 # ============================================================== components
 $Apps = @(
-    @{ Id = 'Microsoft.PowerShell';      Name = 'PowerShell 7' }
-    @{ Id = 'Microsoft.WindowsTerminal'; Name = 'Windows Terminal' }
+    @{ Id = 'Microsoft.PowerShell';      Name = 'PowerShell 7'; Command = 'pwsh' }
+    @{ Id = 'Microsoft.WindowsTerminal'; Name = 'Windows Terminal'; Command = 'wt' }
     @{ Id = 'Microsoft.VisualStudioCode'; Name = 'VS Code'; Command = 'code' }
-    @{ Id = 'JanDeDobbeleer.OhMyPosh';   Name = 'oh-my-posh (prompt)' }
-    @{ Id = 'Git.Git';                   Name = 'Git' }
-    @{ Id = 'junegunn.fzf';              Name = 'fzf (fuzzy finder)' }
-    @{ Id = 'Schniz.fnm';                Name = 'fnm (Node version manager)' }
-    @{ Id = 'ajeetdsouza.zoxide';        Name = 'zoxide (smart cd)' }
-    @{ Id = 'GitHub.cli';                Name = 'GitHub CLI' }
-    @{ Id = 'JesseDuffield.lazygit';     Name = 'lazygit' }
-    @{ Id = 'dandavison.delta';          Name = 'delta (git diffs)' }
-    @{ Id = 'BurntSushi.ripgrep.MSVC';   Name = 'ripgrep' }
-    @{ Id = 'sharkdp.fd';                Name = 'fd' }
-    @{ Id = 'sharkdp.bat';               Name = 'bat' }
+    @{ Id = 'JanDeDobbeleer.OhMyPosh';   Name = 'oh-my-posh (prompt)'; Command = 'oh-my-posh' }
+    @{ Id = 'Git.Git';                   Name = 'Git'; Command = 'git' }
+    @{ Id = 'junegunn.fzf';              Name = 'fzf (fuzzy finder)'; Command = 'fzf' }
+    @{ Id = 'Schniz.fnm';                Name = 'fnm (Node version manager)'; Command = 'fnm' }
+    @{ Id = 'ajeetdsouza.zoxide';        Name = 'zoxide (smart cd)'; Command = 'zoxide' }
+    @{ Id = 'GitHub.cli';                Name = 'GitHub CLI'; Command = 'gh' }
+    @{ Id = 'JesseDuffield.lazygit';     Name = 'lazygit'; Command = 'lazygit' }
+    @{ Id = 'dandavison.delta';          Name = 'delta (git diffs)'; Command = 'delta' }
+    @{ Id = 'BurntSushi.ripgrep.MSVC';   Name = 'ripgrep'; Command = 'rg' }
+    @{ Id = 'sharkdp.fd';                Name = 'fd'; Command = 'fd' }
+    @{ Id = 'sharkdp.bat';               Name = 'bat'; Command = 'bat' }
 )
 
 # Installs one winget package. Returns $true if it is installed afterwards.
@@ -308,6 +309,24 @@ function Install-VSCodeSettings {
     Write-Ok "added $($missing.Count) setting(s) to $VSCodeSettings"
 }
 
+# Commits publish the author email, so offer GitHub's no-reply address instead of a personal one.
+function Set-GitEmail {
+    $current = git config --global user.email
+    if ($current -like '*@users.noreply.github.com') { Write-Ok 'git email is already private'; return }
+    if ($current -and $All) { Write-Warn2 'git email is a personal address; run without -All to switch to a private one'; return }
+    $skip = if ($current) { "keep $current" } else { 'type an email instead' }
+    $login = (Read-Host "    GitHub username, to use its private no-reply email (Enter to $skip)").Trim()
+    if ($login -match '^[A-Za-z0-9-]+$') {
+        try {
+            [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+            $user = Invoke-RestMethod "https://api.github.com/users/$login" -UseBasicParsing -ErrorAction Stop
+            $email = "$($user.id)+$($user.login)@users.noreply.github.com"
+            if ((Read-Host "    Use $email ? [Y/n]").Trim() -notmatch '^n') { git config --global user.email $email; Write-Ok "git email: $email"; return }
+        } catch { Write-Warn2 "could not look up '$login' on GitHub: $($_.Exception.Message)" }
+    } elseif ($login) { Write-Warn2 'that is not a valid GitHub username' }
+    if (-not $current) { $e = (Read-Host '    git user.email (Enter to skip)').Trim(); if ($e) { git config --global user.email $e } }
+}
+
 function Install-GitConfig {
     Write-Step 'Configuring git (delta diffs, identity)'
     if (-not (Get-Command git -ErrorAction SilentlyContinue)) { Write-Warn2 'git not found (install Apps first), skipped'; $script:failed += 'git config'; return }
@@ -320,7 +339,7 @@ function Install-GitConfig {
         Write-Ok 'delta set as diff pager'
     } else { Write-Warn2 'delta not found (install Apps first), pager left unchanged'; $script:failed += 'delta pager' }
     if (-not (git config --global user.name))  { $n = Read-Host '    git user.name (Enter to skip)';  if ($n) { git config --global user.name $n } }
-    if (-not (git config --global user.email)) { $e = Read-Host '    git user.email (Enter to skip)'; if ($e) { git config --global user.email $e } }
+    Set-GitEmail
 }
 
 function Install-Node {
@@ -329,6 +348,71 @@ function Install-Node {
     fnm install --lts
     fnm default lts-latest
     Write-Ok 'Node LTS set as default'
+}
+
+# ============================================================== health check (read-only)
+function Write-Check([bool]$ok, $msg, $fix) {
+    if ($ok) { Write-Host "    [ok]  $msg" -ForegroundColor Green; return }
+    $script:issues++
+    Write-Host "    [!!]  Needs attention - $msg" -ForegroundColor Yellow
+    if ($fix) { Write-Host "          fix: $fix" -ForegroundColor Gray }
+}
+
+function Show-Health {
+    $script:issues = 0
+    Update-SessionPath
+    Write-Step 'Apps'
+    foreach ($app in $Apps) { Write-Check ([bool](Get-Command $app.Command -ErrorAction SilentlyContinue)) $app.Name 'menu 2 > Apps' }
+
+    Write-Step 'PATH'
+    $bad = 0
+    foreach ($scope in 'User', 'Machine') {
+        foreach ($entry in ([Environment]::GetEnvironmentVariable('Path', $scope) -split ';')) {
+            $dir = [Environment]::ExpandEnvironmentVariables($entry.Trim().Trim('"'))
+            if (-not $dir -or (Test-Path -LiteralPath $dir -PathType Container -ErrorAction SilentlyContinue)) { continue }
+            $bad++
+            $why = if (Test-Path -LiteralPath $dir -ErrorAction SilentlyContinue) { 'is a file, but PATH needs its folder' } else { 'does not exist' }
+            Write-Check $false "$scope PATH: $dir $why" 'edit it in Environment Variables'
+        }
+    }
+    if (-not $bad) { Write-Check $true 'all folders exist' }
+
+    Write-Step 'Terminal and PowerShell'
+    if (Test-Path $TerminalSettings) {
+        try {
+            $wt = [IO.File]::ReadAllText($TerminalSettings) | ConvertFrom-Json -ErrorAction Stop
+            Write-Check $true 'Terminal settings are readable'
+            foreach ($p in @($wt.profiles.defaults) + @($wt.profiles.list)) {
+                if (-not $p) { continue }
+                $name = if ($p.name) { $p.name } else { 'defaults' }
+                if ($p.startingDirectory) {
+                    $dir = [Environment]::ExpandEnvironmentVariables($p.startingDirectory)
+                    Write-Check (Test-Path -LiteralPath $dir -PathType Container -ErrorAction SilentlyContinue) "$name starting folder exists: $dir" 'menu 2 > Windows Terminal settings'
+                }
+                if ($p.elevate) { Write-Check $false "$name always opens as administrator" 'menu 2 > Windows Terminal settings' }
+            }
+        } catch { Write-Check $false 'Terminal settings could not be read (invalid JSON or comments)' 'open them in Terminal with Ctrl+Shift+,' }
+    } else { Write-Check $false 'Terminal settings not found' 'menu 2 > Windows Terminal settings' }
+    Write-Check (Test-Path "$env:WINDIR\Fonts\JetBrainsMonoNerdFontMono-Regular.ttf") 'Nerd Font installed for all users' 'menu 2 > JetBrainsMono Nerd Font'
+    $profileDir = Get-PwshProfileDir
+    if ($profileDir) {
+        foreach ($f in 'Microsoft.PowerShell_profile.ps1', 'profile.ps1', 'forest.omp.json') { Write-Check (Test-Path (Join-Path $profileDir $f)) "profile file: $f" 'menu 2 > PowerShell profiles' }
+        foreach ($m in 'Terminal-Icons', 'PSFzf') { Write-Check (Test-Path (Join-Path $profileDir "Modules\$m")) "module: $m" 'menu 2 > PowerShell modules' }
+    }
+
+    Write-Step 'Git, GitHub and Node'
+    if (Get-Command git -ErrorAction SilentlyContinue) {
+        $pager = git config --global core.pager
+        if ($pager) { Write-Check ([bool](Get-Command ($pager -split ' ')[0] -ErrorAction SilentlyContinue)) "Git pager: $pager" 'menu 2 > Apps' }
+        Write-Check ([bool](git config --global user.name)) 'Git name' 'menu 2 > Git config'
+        Write-Check ((git config --global user.email) -like '*@users.noreply.github.com') 'Git email: GitHub no-reply address' 'menu 2 > Git config'
+    }
+    if (Get-Command gh -ErrorAction SilentlyContinue) { gh auth status *> $null; Write-Check ($LASTEXITCODE -eq 0) 'GitHub CLI sign-in' 'menu 5' }
+    if (Get-Command fnm -ErrorAction SilentlyContinue) { Write-Check ([bool]((fnm list 2>$null) -match 'v\d+\.')) 'Node (installed with fnm)' 'menu 2 > Node LTS' }
+
+    Write-Host ''
+    if ($script:issues) { Write-Host "  $($script:issues) item(s) need attention. Nothing was changed." -ForegroundColor Yellow }
+    else { Write-Host '  Everything looks good.' -ForegroundColor Green }
 }
 
 # Order matters: later components need the apps component. Browser is first so its question comes up front.
@@ -442,24 +526,27 @@ function Show-Menu {
         Write-Host "   [3] Save this PC's configs (export to config folder)" -ForegroundColor White
         Write-Host '   [4] Open the GitHub page' -ForegroundColor White
         Write-Host '   [5] Accounts and sync (opens each app so you can sign in)' -ForegroundColor White
+        Write-Host '   [6] Health check (changes nothing)' -ForegroundColor White
         Write-Host '   [0] Exit' -ForegroundColor White
         Write-Host ''
         Write-Host '  ------------------------------------------------------------' -ForegroundColor DarkGray
         Write-Host '   Safe to re-run: installed apps are skipped, replaced' -ForegroundColor DarkGray
         Write-Host '   configs are backed up with a timestamp.' -ForegroundColor DarkGray
         Write-Host ''
-        switch ((Read-Host '  Choose a menu option [1,2,3,4,5,0]').Trim()) {
+        switch ((Read-Host '  Choose a menu option [1,2,3,4,5,6,0]').Trim()) {
             '1' { Show-Header; Invoke-Components $Components; Wait-Key }
             '2' { Show-ComponentPicker }
             '3' { Show-Header; Export-Configs; Wait-Key }
             '4' { Start-Process $RepoUrl }
             '5' { Show-Header; Show-SyncGuide; Wait-Key }
+            '6' { Show-Header; Show-Health; Wait-Key }
             '0' { return }
         }
     }
 }
 
 # ============================================================== entry
+if ($Check)    { Show-Health; return }
 if ($Export)   { Export-Configs; return }
 if ($All)      { Invoke-Components $Components; return }
 Show-Menu
