@@ -21,6 +21,8 @@ param(
     [switch]$Tailscale,   # install Tailscale without asking
     [switch]$Bitwarden,   # install Bitwarden without asking
     [switch]$Check,       # health check only, changes nothing
+    [ValidateSet('All', 'User', 'System')]
+    [string]$RepairPath,  # fix bad PATH entries, asking about each one
     [switch]$Export       # copy this PC's configs into .\config and exit
 )
 
@@ -350,6 +352,86 @@ function Install-Node {
     Write-Ok 'Node LTS set as default'
 }
 
+# ============================================================== PATH repair
+# Lists PATH entries that are not folders. Kind: File, Missing, or NoDrive (drive not connected).
+function Get-PathProblem([string]$raw) {
+    foreach ($entry in ($raw -split ';')) {
+        $path = [Environment]::ExpandEnvironmentVariables($entry.Trim().Trim('"'))
+        if (-not $path -or (Test-Path -LiteralPath $path -PathType Container -ErrorAction SilentlyContinue)) { continue }
+        $root = [IO.Path]::GetPathRoot($path)
+        $kind = if (Test-Path -LiteralPath $path -ErrorAction SilentlyContinue) { 'File' }
+                elseif ($root -and -not (Test-Path -LiteralPath $root -ErrorAction SilentlyContinue)) { 'NoDrive' }
+                else { 'Missing' }
+        [pscustomobject]@{ Entry = $entry; Path = $path; Kind = $kind }
+    }
+}
+
+# Asks about each bad entry in one registry key. Backs up first and returns $true if PATH changed.
+function Repair-PathKey($key, $label, $backupDir) {
+    $raw = [string]$key.GetValue('Path', '', [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
+    $problems = @(Get-PathProblem $raw)
+    if (-not $problems.Count) { Write-Ok "$label PATH: nothing to repair"; return $false }
+    $entries = New-Object System.Collections.Generic.List[string]
+    foreach ($e in ($raw -split ';')) { if ($e.Trim()) { $entries.Add($e) } }
+    $changes = 0
+    foreach ($p in $problems) {
+        $i = $entries.IndexOf($p.Entry)
+        if ($i -lt 0) { continue }
+        Write-Host "`n    $label PATH: $($p.Path)"
+        if ($p.Kind -eq 'File') {
+            $folder = Split-Path $p.Entry.Trim().Trim('"')
+            if ((Read-Host "    This is a file. Change it to its folder, $folder ? [y/N]").Trim() -notmatch '^y') { continue }
+            $same = @($entries | Where-Object { $_.Trim().Trim('"').TrimEnd('\') -eq $folder.TrimEnd('\') })
+            if ($same.Count) { $entries.RemoveAt($i) } else { $entries[$i] = $folder }
+        } else {
+            $why = if ($p.Kind -eq 'NoDrive') { 'Its drive is not connected. Keep it if you still use that drive.' } else { 'This folder does not exist.' }
+            if ((Read-Host "    $why Remove this entry? [y/N]").Trim() -notmatch '^y') { continue }
+            $entries.RemoveAt($i)
+        }
+        $changes++
+    }
+    if (-not $changes) { Write-Ok "$label PATH: unchanged"; return $false }
+    $backup = Join-Path $backupDir "path-backup-$label-$(Get-Date -Format 'yyyyMMdd-HHmmss').txt"
+    try {
+        [IO.File]::WriteAllText($backup, $raw)
+        $key.SetValue('Path', ($entries -join ';'), $key.GetValueKind('Path'))
+    } catch { Write-Warn2 "$label PATH not changed: $($_.Exception.Message)"; return $false }
+    Write-Ok "$label PATH: $changes change(s) saved. Old value: $backup"
+    return $true
+}
+
+# Tells running programs that environment variables changed, so new terminals see the new PATH.
+function Send-EnvironmentChange {
+    if (-not ('TerminalSetup.Native' -as [type])) {
+        Add-Type -Namespace TerminalSetup -Name Native -MemberDefinition '[DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern IntPtr SendMessageTimeout(IntPtr h, uint m, UIntPtr w, string l, uint f, uint t, out UIntPtr r);'
+    }
+    $result = [UIntPtr]::Zero
+    [void][TerminalSetup.Native]::SendMessageTimeout([IntPtr]0xffff, 0x1A, [UIntPtr]::Zero, 'Environment', 2, 2000, [ref]$result)
+}
+
+function Repair-Path([string]$scope = 'All') {
+    Write-Step 'Repairing PATH (asks before each change)'
+    $changed = $false
+    if ($scope -ne 'System') {
+        $key = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey('Environment', $true)
+        try { if (Repair-PathKey $key 'User' $HOME) { $changed = $true } } finally { $key.Close() }
+    }
+    if ($scope -ne 'User') {
+        $admin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+        if ($admin) {
+            $key = [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey('SYSTEM\CurrentControlSet\Control\Session Manager\Environment', $true)
+            try { if (Repair-PathKey $key 'System' $HOME) { $changed = $true } } finally { $key.Close() }
+        } elseif (@(Get-PathProblem ([Environment]::GetEnvironmentVariable('Path', 'Machine'))).Count) {
+            Write-Host ''
+            if ((Read-Host '    System PATH has entries to repair and needs admin rights. Open an admin window? [y/N]').Trim() -match '^y') {
+                try { Start-Process powershell.exe -Verb RunAs -ArgumentList "-NoProfile -ExecutionPolicy Bypass -File `"$PSCommandPath`" -RepairPath System" }
+                catch { Write-Warn2 'admin window was declined, System PATH unchanged' }
+            }
+        } else { Write-Ok 'System PATH: nothing to repair' }
+    }
+    if ($changed) { Send-EnvironmentChange; Write-Ok 'Open a new terminal to use the repaired PATH.' }
+}
+
 # ============================================================== health check (read-only)
 function Write-Check([bool]$ok, $msg, $fix) {
     if ($ok) { Write-Host "    [ok]  $msg" -ForegroundColor Green; return }
@@ -367,12 +449,10 @@ function Show-Health {
     Write-Step 'PATH'
     $bad = 0
     foreach ($scope in 'User', 'Machine') {
-        foreach ($entry in ([Environment]::GetEnvironmentVariable('Path', $scope) -split ';')) {
-            $dir = [Environment]::ExpandEnvironmentVariables($entry.Trim().Trim('"'))
-            if (-not $dir -or (Test-Path -LiteralPath $dir -PathType Container -ErrorAction SilentlyContinue)) { continue }
+        foreach ($p in @(Get-PathProblem ([Environment]::GetEnvironmentVariable('Path', $scope)))) {
             $bad++
-            $why = if (Test-Path -LiteralPath $dir -ErrorAction SilentlyContinue) { 'is a file, but PATH needs its folder' } else { 'does not exist' }
-            Write-Check $false "$scope PATH: $dir $why" 'edit it in Environment Variables'
+            if ($p.Kind -eq 'File') { Write-Check $false "$scope PATH: $($p.Path) is a file, but PATH needs its folder" 'menu 7' }
+            else { Write-Host "    [--]  $scope PATH: $($p.Path) does not exist (harmless leftover; menu 7 can remove it)" -ForegroundColor DarkGray }
         }
     }
     if (-not $bad) { Write-Check $true 'all folders exist' }
@@ -527,25 +607,28 @@ function Show-Menu {
         Write-Host '   [4] Open the GitHub page' -ForegroundColor White
         Write-Host '   [5] Accounts and sync (opens each app so you can sign in)' -ForegroundColor White
         Write-Host '   [6] Health check (changes nothing)' -ForegroundColor White
+        Write-Host '   [7] Repair PATH (asks before each change)' -ForegroundColor White
         Write-Host '   [0] Exit' -ForegroundColor White
         Write-Host ''
         Write-Host '  ------------------------------------------------------------' -ForegroundColor DarkGray
         Write-Host '   Safe to re-run: installed apps are skipped, replaced' -ForegroundColor DarkGray
         Write-Host '   configs are backed up with a timestamp.' -ForegroundColor DarkGray
         Write-Host ''
-        switch ((Read-Host '  Choose a menu option [1,2,3,4,5,6,0]').Trim()) {
+        switch ((Read-Host '  Choose a menu option [1,2,3,4,5,6,7,0]').Trim()) {
             '1' { Show-Header; Invoke-Components $Components; Wait-Key }
             '2' { Show-ComponentPicker }
             '3' { Show-Header; Export-Configs; Wait-Key }
             '4' { Start-Process $RepoUrl }
             '5' { Show-Header; Show-SyncGuide; Wait-Key }
             '6' { Show-Header; Show-Health; Wait-Key }
+            '7' { Show-Header; Repair-Path; Wait-Key }
             '0' { return }
         }
     }
 }
 
 # ============================================================== entry
+if ($RepairPath) { Repair-Path $RepairPath; Wait-Key; return }
 if ($Check)    { Show-Health; return }
 if ($Export)   { Export-Configs; return }
 if ($All)      { Invoke-Components $Components; return }

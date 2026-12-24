@@ -26,6 +26,7 @@ irm https://raw.githubusercontent.com/rnldvrgl/terminal-setup/main/install.ps1 |
    [4] Open the GitHub page
    [5] Accounts and sync (opens each app so you can sign in)
    [6] Health check (changes nothing)
+   [7] Repair PATH (asks before each change)
    [0] Exit
 ```
 
@@ -109,6 +110,9 @@ Add `-Browser Edge`, `Firefox` or `Dia` to choose the browser without being aske
 
 Something not working? Run menu option **6** (or `setup.ps1 -Check`). It lists missing apps, bad PATH entries
 and broken settings, with how to fix each one. It changes nothing.
+
+Option **7** fixes PATH entries that point to a file and removes ones whose folder is gone. It asks about each
+one and saves the old PATH in your user folder first.
 
 Terminal opens as a normal user. For an admin tab, Ctrl+click a profile in the new-tab menu.
 
