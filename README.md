@@ -27,6 +27,7 @@ irm https://raw.githubusercontent.com/rnldvrgl/terminal-setup/main/install.ps1 |
    [5] Accounts and sync (opens each app so you can sign in)
    [6] Health check (changes nothing)
    [7] Repair PATH (asks before each change)
+   [8] Developer tools (Docker, WSL, languages, databases...)
    [0] Exit
 ```
 
@@ -115,6 +116,22 @@ Option **7** fixes PATH entries that point to a file and removes ones whose fold
 one and saves the old PATH in your user folder first.
 
 Terminal opens as a normal user. For an admin tab, Ctrl+click a profile in the new-tab menu.
+
+## Developer tools (optional)
+
+Menu option **8** lists extra tools. Nothing is selected at first, and "Install everything" does not include them.
+
+| Group | Tools |
+|---|---|
+| Containers and Linux | WSL with Ubuntu, Docker Desktop, kubectl |
+| Languages | Python, PHP, Composer, .NET, Java, Go, Rust |
+| JavaScript | pnpm, Bun (Node LTS is in the main setup) |
+| Databases and APIs | DBeaver, MongoDB Compass, Postman, Bruno |
+| Editors and utilities | GitHub Desktop, Cursor, Claude Code, 7-Zip |
+| Cloud | AWS CLI, Azure CLI, Terraform |
+
+Without the menu: `setup.ps1 -Dev "Docker,Python,DBeaver"`. Docker Desktop needs WSL, so it is added if missing;
+restart Windows afterwards. Docker Desktop is free for personal use, but larger companies need a paid plan.
 
 ## Syncing between PCs
 

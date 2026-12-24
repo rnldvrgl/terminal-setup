@@ -21,6 +21,7 @@ param(
     [switch]$Tailscale,   # install Tailscale without asking
     [switch]$Bitwarden,   # install Bitwarden without asking
     [switch]$Check,       # health check only, changes nothing
+    [string]$Dev,         # developer tools to install, e.g. -Dev 'Docker,Python'
     [ValidateSet('All', 'User', 'System')]
     [string]$RepairPath,  # fix bad PATH entries, asking about each one
     [switch]$Export       # copy this PC's configs into .\config and exit
@@ -352,6 +353,100 @@ function Install-Node {
     Write-Ok 'Node LTS set as default'
 }
 
+# ============================================================== developer tools (nothing selected by default)
+# No Command for Python, .NET and Java: Windows' Store stub, a runtime or another JDK would look like a match.
+$DevTools = @(
+    @{ Key = 'WSL';       Group = 'Containers and Linux'; Name = 'WSL with Ubuntu (admin, restart needed)' }
+    @{ Key = 'Docker';    Group = 'Containers and Linux'; Name = 'Docker Desktop (adds WSL; large companies need a paid plan)'; Id = 'Docker.DockerDesktop'; Command = 'docker' }
+    @{ Key = 'kubectl';   Group = 'Containers and Linux'; Name = 'kubectl (Kubernetes)'; Id = 'Kubernetes.kubectl'; Command = 'kubectl' }
+    @{ Key = 'Python';    Group = 'Languages'; Name = 'Python 3.14';       Id = 'Python.Python.3.14' }
+    @{ Key = 'PHP';       Group = 'Languages'; Name = 'PHP 8.5';           Id = 'PHP.PHP.8.5'; Command = 'php' }
+    @{ Key = 'Composer';  Group = 'Languages'; Name = 'Composer (opens its download page; install PHP first)'; Url = 'https://getcomposer.org/download/'; Command = 'composer' }
+    @{ Key = 'DotNet';    Group = 'Languages'; Name = '.NET SDK 10';       Id = 'Microsoft.DotNet.SDK.10' }
+    @{ Key = 'Java';      Group = 'Languages'; Name = 'Java 25 (Temurin JDK)'; Id = 'EclipseAdoptium.Temurin.25.JDK' }
+    @{ Key = 'Go';        Group = 'Languages'; Name = 'Go';                Id = 'GoLang.Go'; Command = 'go' }
+    @{ Key = 'Rust';      Group = 'Languages'; Name = 'Rust (rustup)';     Id = 'Rustlang.Rustup'; Command = 'rustup' }
+    @{ Key = 'pnpm';      Group = 'JavaScript'; Name = 'pnpm';             Id = 'pnpm.pnpm'; Command = 'pnpm' }
+    @{ Key = 'Bun';       Group = 'JavaScript'; Name = 'Bun';              Id = 'Oven-sh.Bun'; Command = 'bun' }
+    @{ Key = 'DBeaver';   Group = 'Databases and APIs'; Name = 'DBeaver (SQL databases)'; Id = 'DBeaver.DBeaver.Community' }
+    @{ Key = 'Compass';   Group = 'Databases and APIs'; Name = 'MongoDB Compass'; Id = 'MongoDB.Compass.Full' }
+    @{ Key = 'Postman';   Group = 'Databases and APIs'; Name = 'Postman (API testing)'; Id = 'Postman.Postman' }
+    @{ Key = 'Bruno';     Group = 'Databases and APIs'; Name = 'Bruno (API testing, saves to files)'; Id = 'Bruno.Bruno' }
+    @{ Key = 'GitHubDesktop'; Group = 'Editors and utilities'; Name = 'GitHub Desktop'; Id = 'GitHub.GitHubDesktop' }
+    @{ Key = 'Cursor';    Group = 'Editors and utilities'; Name = 'Cursor (AI editor)'; Id = 'Anysphere.Cursor'; Command = 'cursor' }
+    @{ Key = 'ClaudeCode'; Group = 'Editors and utilities'; Name = 'Claude Code'; Id = 'Anthropic.ClaudeCode'; Command = 'claude' }
+    @{ Key = '7zip';      Group = 'Editors and utilities'; Name = '7-Zip'; Id = '7zip.7zip' }
+    @{ Key = 'AWS';       Group = 'Cloud'; Name = 'AWS CLI';               Id = 'Amazon.AWSCLI'; Command = 'aws' }
+    @{ Key = 'Azure';     Group = 'Cloud'; Name = 'Azure CLI';             Id = 'Microsoft.AzureCLI'; Command = 'az' }
+    @{ Key = 'Terraform'; Group = 'Cloud'; Name = 'Terraform';             Id = 'Hashicorp.Terraform'; Command = 'terraform' }
+)
+
+function Test-Wsl {
+    if (-not (Get-Command wsl.exe -ErrorAction SilentlyContinue)) { return $false }
+    wsl.exe --status *> $null
+    return $LASTEXITCODE -eq 0
+}
+
+# Returns $true if WSL is ready or will be after a restart.
+function Install-Wsl {
+    if (Test-Wsl) { Write-Ok 'already installed: WSL'; return $true }
+    Write-Host '    installing: WSL with Ubuntu (approve the UAC prompt) ...'
+    try {
+        $p = Start-Process wsl.exe -ArgumentList '--install -d Ubuntu --no-launch' -Verb RunAs -Wait -PassThru -ErrorAction Stop
+        # 3010 = success, restart required
+        if ($p.ExitCode -in 0, 3010) { $script:restart = $true; Write-Ok 'installed: WSL. After restarting, open Ubuntu once to create its user.'; return $true }
+        Write-Warn2 "FAILED: WSL (exit $($p.ExitCode); run 'wsl --install' in an admin terminal to see why)"
+    } catch { Write-Warn2 'WSL skipped: admin prompt was declined or could not start' }
+    $script:failed += 'WSL'
+    return $false
+}
+
+function Install-DevTools($keys) {
+    Write-Step 'Installing developer tools'
+    $script:restart = $false
+    $keys = @($keys)
+    if ($keys -contains 'Docker' -and $keys -notcontains 'WSL' -and -not (Test-Wsl)) { Write-Ok 'Docker Desktop needs WSL, adding it'; $keys += 'WSL' }
+    foreach ($tool in $DevTools) {   # list order, so WSL comes before Docker and PHP before Composer
+        if ($keys -notcontains $tool.Key) { continue }
+        if ($tool.Key -eq 'WSL') { $wslReady = Install-Wsl; continue }
+        if ($tool.Key -eq 'Docker' -and $keys -contains 'WSL' -and -not $wslReady) { Write-Warn2 'Docker Desktop skipped: WSL is not installed'; $script:failed += 'Docker Desktop'; continue }
+        if ($tool.Id) { [void](Install-WingetApp $tool); Update-SessionPath; continue }
+        if (Get-Command $tool.Command -ErrorAction SilentlyContinue) { Write-Ok "already installed: $($tool.Key)"; continue }
+        Start-Process $tool.Url
+        Write-Warn2 "$($tool.Key): download it from the page that just opened ($($tool.Url))"
+    }
+    Write-Host ''
+    if ($script:failed.Count) { Write-Warn2 "Finished with problems: $($script:failed -join ', ')" } else { Write-Ok 'Done. Open a new terminal to use the new tools.' }
+    if ($script:restart) { Write-Warn2 'Restart Windows to finish installing WSL. This script will not restart it for you.' }
+}
+
+function Show-DevPicker {
+    $on = @{}
+    while ($true) {
+        Show-Header
+        Write-Host '  Developer tools  (type numbers to select, e.g. 1 4 9)' -ForegroundColor White
+        $group = ''
+        for ($i = 0; $i -lt $DevTools.Count; $i++) {
+            $d = $DevTools[$i]
+            if ($d.Group -ne $group) { $group = $d.Group; Write-Host "`n   $group" -ForegroundColor Cyan }
+            if ($on[$d.Key]) { $mark = '[x]'; $color = 'Green' } else { $mark = '[ ]'; $color = 'Gray' }
+            Write-Host ("  {0,2}  {1} {2}" -f ($i + 1), $mark, $d.Name) -ForegroundColor $color
+        }
+        Write-Host "`n   [N] Select none   [I] Install selected   [0] Back`n" -ForegroundColor Cyan
+        $choice = (Read-Host '  Choice').Trim()
+        if ($choice -eq '0') { return }
+        if ($choice -eq 'n') { $on = @{}; continue }
+        if ($choice -eq 'i') {
+            $keys = @($DevTools | Where-Object { $on[$_.Key] } | ForEach-Object { $_.Key })
+            if (-not $keys.Count) { continue }
+            Show-Header; $script:failed = @(); Install-DevTools $keys; Wait-Key; return
+        }
+        foreach ($n in ($choice -split '[\s,]+')) {
+            if ($n -match '^\d{1,2}$' -and [int]$n -ge 1 -and [int]$n -le $DevTools.Count) { $k = $DevTools[[int]$n - 1].Key; $on[$k] = -not $on[$k] }
+        }
+    }
+}
+
 # ============================================================== PATH repair
 # Lists PATH entries that are not folders. Kind: File, Missing, or NoDrive (drive not connected).
 function Get-PathProblem([string]$raw) {
@@ -608,13 +703,14 @@ function Show-Menu {
         Write-Host '   [5] Accounts and sync (opens each app so you can sign in)' -ForegroundColor White
         Write-Host '   [6] Health check (changes nothing)' -ForegroundColor White
         Write-Host '   [7] Repair PATH (asks before each change)' -ForegroundColor White
+        Write-Host '   [8] Developer tools (Docker, WSL, languages, databases...)' -ForegroundColor White
         Write-Host '   [0] Exit' -ForegroundColor White
         Write-Host ''
         Write-Host '  ------------------------------------------------------------' -ForegroundColor DarkGray
         Write-Host '   Safe to re-run: installed apps are skipped, replaced' -ForegroundColor DarkGray
         Write-Host '   configs are backed up with a timestamp.' -ForegroundColor DarkGray
         Write-Host ''
-        switch ((Read-Host '  Choose a menu option [1,2,3,4,5,6,7,0]').Trim()) {
+        switch ((Read-Host '  Choose a menu option [1,2,3,4,5,6,7,8,0]').Trim()) {
             '1' { Show-Header; Invoke-Components $Components; Wait-Key }
             '2' { Show-ComponentPicker }
             '3' { Show-Header; Export-Configs; Wait-Key }
@@ -622,6 +718,7 @@ function Show-Menu {
             '5' { Show-Header; Show-SyncGuide; Wait-Key }
             '6' { Show-Header; Show-Health; Wait-Key }
             '7' { Show-Header; Repair-Path; Wait-Key }
+            '8' { Show-DevPicker }
             '0' { return }
         }
     }
@@ -631,5 +728,12 @@ function Show-Menu {
 if ($RepairPath) { Repair-Path $RepairPath; Wait-Key; return }
 if ($Check)    { Show-Health; return }
 if ($Export)   { Export-Configs; return }
-if ($All)      { Invoke-Components $Components; return }
+if ($All)      { Invoke-Components $Components }
+if ($Dev) {
+    $keys = @($Dev -split '[\s,]+' | Where-Object { $_ })
+    $unknown = @($keys | Where-Object { @($DevTools | ForEach-Object { $_.Key }) -notcontains $_ })
+    if ($unknown.Count) { Write-Warn2 "Unknown developer tools: $($unknown -join ', '). Choose from: $(@($DevTools | ForEach-Object { $_.Key }) -join ', ')" }
+    else { $script:failed = @(); Install-DevTools $keys }
+}
+if ($All -or $Dev) { return }
 Show-Menu
