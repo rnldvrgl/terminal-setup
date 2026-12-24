@@ -24,6 +24,7 @@ irm https://raw.githubusercontent.com/rnldvrgl/terminal-setup/main/install.ps1 |
    [2] Choose components
    [3] Save this PC's configs (export to config folder)
    [4] Open the GitHub page
+   [5] Accounts and sync (opens each app so you can sign in)
    [0] Exit
 ```
 
@@ -38,7 +39,9 @@ You can read both scripts here before running them.
 
 | Component | Details |
 |---|---|
-| Apps (via winget) | PowerShell 7, Windows Terminal, oh-my-posh, Git, fzf, fnm, zoxide, GitHub CLI, lazygit, delta, ripgrep, fd, bat |
+| Apps (via winget) | PowerShell 7, Windows Terminal, VS Code, oh-my-posh, Git, fzf, fnm, zoxide, GitHub CLI, lazygit, delta, ripgrep, fd, bat |
+| Browser | Your choice of Edge, Firefox or Dia (Dia opens its official download page) |
+| Optional apps | Tailscale and Bitwarden; setup asks about each one |
 | Font | JetBrainsMono Nerd Font, installed for all users so icons work even in an admin terminal |
 | PowerShell modules | Terminal-Icons (file icons in `ls`), PSFzf (fuzzy search) |
 | PowerShell profile | oh-my-posh prompt (everforest theme), history suggestions, fzf, fnm, zoxide, git shortcuts |
@@ -100,6 +103,17 @@ From a downloaded or cloned copy of this repo:
 powershell -ExecutionPolicy Bypass -File .\setup.ps1        # menu
 powershell -ExecutionPolicy Bypass -File .\setup.ps1 -All   # install everything, no menu
 ```
+
+Add `-Browser Edge`, `Firefox` or `Dia` to choose the browser without being asked, and `-Tailscale` or `-Bitwarden` to install those. With `-All`, anything not named is skipped.
+
+## Syncing between PCs
+
+| What | How |
+|---|---|
+| Terminal, PowerShell profile, prompt | This repo: Export on one PC, push, run setup on the other |
+| VS Code settings and extensions | VS Code's Backup and Sync Settings |
+| Bookmarks, tabs, passwords | Your browser's own sync, or a password manager |
+| Accounts | Sign in once on each PC; never store passwords or tokens in this repo |
 
 ## Using it with your own settings
 

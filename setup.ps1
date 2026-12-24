@@ -16,6 +16,10 @@
 #>
 param(
     [switch]$All,         # install every component without showing the menu
+    [ValidateSet('Ask', 'Edge', 'Firefox', 'Dia', 'Skip')]
+    [string]$Browser = 'Ask',   # main browser; with -All, 'Ask' means skip so nothing waits for input
+    [switch]$Tailscale,   # install Tailscale without asking
+    [switch]$Bitwarden,   # install Bitwarden without asking
     [switch]$Export       # copy this PC's configs into .\config and exit
 )
 
@@ -70,6 +74,7 @@ function Copy-WithBackup($source, $dest) {
 $Apps = @(
     @{ Id = 'Microsoft.PowerShell';      Name = 'PowerShell 7' }
     @{ Id = 'Microsoft.WindowsTerminal'; Name = 'Windows Terminal' }
+    @{ Id = 'Microsoft.VisualStudioCode'; Name = 'VS Code'; Command = 'code' }
     @{ Id = 'JanDeDobbeleer.OhMyPosh';   Name = 'oh-my-posh (prompt)' }
     @{ Id = 'Git.Git';                   Name = 'Git' }
     @{ Id = 'junegunn.fzf';              Name = 'fzf (fuzzy finder)' }
@@ -83,25 +88,114 @@ $Apps = @(
     @{ Id = 'sharkdp.bat';               Name = 'bat' }
 )
 
+# Installs one winget package. Returns $true if it is installed afterwards.
+function Install-WingetApp($app, [switch]$SkipCheck) {
+    if (-not (Get-Command winget -ErrorAction SilentlyContinue)) {
+        Write-Warn2 "winget not found, skipped $($app.Name). Update 'App Installer' from the Microsoft Store."
+        $script:failed += $app.Name; return $false
+    }
+    $id = @('-e', '--id', $app.Id, '--source', 'winget', '--accept-source-agreements')
+    if (-not $SkipCheck) {
+        $found = $app.Command -and (Get-Command $app.Command -ErrorAction SilentlyContinue)
+        if (-not $found) { winget list @id *> $null; $found = $LASTEXITCODE -eq 0 }
+        if ($found) { Write-Ok "already installed: $($app.Name)"; return $true }
+    }
+    Write-Host "    installing: $($app.Name) ..."
+    winget install @id --silent --accept-package-agreements *> $null
+    # 0x8A15007D: winget refuses per-user portable apps from an admin terminal, so install for all users instead
+    if ($LASTEXITCODE -eq -1978335107) { winget install @id --scope machine --silent --accept-package-agreements *> $null }
+    if ($LASTEXITCODE -eq 0) { Write-Ok "installed: $($app.Name)"; return $true }
+    Write-Warn2 ("FAILED: {0} (exit 0x{1:X8}; run 'winget install -e --id {2}' to see why)" -f $app.Name, $LASTEXITCODE, $app.Id)
+    $script:failed += $app.Name
+    return $false
+}
+
 function Install-Apps {
     Write-Step 'Installing apps with winget'
-    if (-not (Get-Command winget -ErrorAction SilentlyContinue)) {
-        Write-Warn2 'winget not found. Update "App Installer" from the Microsoft Store, then re-run.'
-        $script:failed += 'apps (no winget)'; return
-    }
-    foreach ($app in $Apps) {
-        winget list -e --id $app.Id --accept-source-agreements *> $null
-        if ($LASTEXITCODE -eq 0) { Write-Ok "already installed: $($app.Name)"; continue }
-        Write-Host "    installing: $($app.Name) ..."
-        winget install -e --id $app.Id --silent --accept-source-agreements --accept-package-agreements *> $null
-        # 0x8A15007D: winget refuses per-user portable apps from an admin terminal, so install for all users instead
-        if ($LASTEXITCODE -eq -1978335107) {
-            winget install -e --id $app.Id --scope machine --silent --accept-source-agreements --accept-package-agreements *> $null
-        }
-        if ($LASTEXITCODE -eq 0) { Write-Ok "installed: $($app.Name)" }
-        else { Write-Warn2 "FAILED: $($app.Name) (exit $LASTEXITCODE)"; $script:failed += $app.Name }
+    foreach ($app in $Apps) { [void](Install-WingetApp $app) }
+    Update-SessionPath
+}
+
+$Extras = @(
+    @{ Id = 'Tailscale.Tailscale'; Name = 'Tailscale (reach your other PCs)' }
+    @{ Id = 'Bitwarden.Bitwarden'; Name = 'Bitwarden (password manager)' }
+)
+
+function Install-Extras {
+    Write-Step 'Optional apps'
+    foreach ($app in $Extras) {
+        $want = ($app.Id -like 'Tailscale*' -and $Tailscale) -or ($app.Id -like 'Bitwarden*' -and $Bitwarden)
+        if (-not $want -and -not $All) { $want = (Read-Host "    Install $($app.Name)? [y/N]").Trim() -match '^y' }
+        if ($want) { [void](Install-WingetApp $app) } else { Write-Ok "skipped: $($app.Name)" }
     }
     Update-SessionPath
+}
+
+# Dia has no winget package (gnome.Dia is an unrelated diagram editor), so its official site is opened instead.
+$Browsers = @(
+    @{ Key = 'Edge';    Name = 'Microsoft Edge';  StartName = 'Microsoft Edge'; Id = 'Microsoft.Edge';  Exe = 'msedge.exe';  Appx = 'Microsoft.MicrosoftEdge.Stable'; Sync = 'Settings > Profiles > Sync (Microsoft account)' }
+    @{ Key = 'Firefox'; Name = 'Mozilla Firefox'; StartName = 'Firefox'; Id = 'Mozilla.Firefox'; Exe = 'firefox.exe'; Appx = 'Mozilla.Firefox';                Sync = 'Settings > Sync (Mozilla account)' }
+    @{ Key = 'Dia';     Name = 'Dia';             StartName = 'Dia'; Url = 'https://www.diabrowser.com'; Exe = 'dia.exe'; Appx = 'TheBrowserCompany.Dia';  Sync = 'sign in to Dia, then look for Sync in its settings' }
+)
+
+function Test-BrowserInstalled($b) {
+    foreach ($root in 'HKLM:', 'HKCU:') {
+        $key = "$root\SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\$($b.Exe)"
+        $exe = (Get-ItemProperty $key -ErrorAction SilentlyContinue).'(default)'
+        if ($exe -and (Test-Path -LiteralPath $exe.Trim('"'))) { return $true }
+    }
+    return [bool](Get-AppxPackage -Name $b.Appx -ErrorAction SilentlyContinue)
+}
+
+function Install-Browser {
+    Write-Step 'Main browser'
+    $pick = $Browser
+    if ($pick -eq 'Ask') {
+        if ($All) { Write-Ok 'skipped (add -Browser Edge, Firefox or Dia)'; return }
+        for ($i = 0; $i -lt $Browsers.Count; $i++) {
+            $note = if (Test-BrowserInstalled $Browsers[$i]) { ' (installed)' } else { '' }
+            Write-Host "    [$($i + 1)] $($Browsers[$i].Name)$note"
+        }
+        do { $n = (Read-Host '    Choose 1-3, or Enter to skip').Trim() } until ($n -match '^[1-3]?$')
+        $pick = if ($n) { $Browsers[[int]$n - 1].Key } else { 'Skip' }
+    }
+    if ($pick -eq 'Skip') { Write-Ok 'skipped'; return }
+    $b = $Browsers | Where-Object { $_.Key -eq $pick }
+    if (Test-BrowserInstalled $b) { Write-Ok "already installed: $($b.Name)" }
+    elseif ($b.Id) {
+        if (-not (Install-WingetApp $b -SkipCheck)) { return }
+    } else { Start-Process $b.Url; Write-Warn2 "$($b.Name): download it from the page that just opened ($($b.Url))" }
+    Write-Ok "turn on sync: $($b.Sync)"
+    Write-Ok 'make it the default: Windows Settings > Apps > Default apps'
+}
+
+# Opens an app through Explorer, so it starts as the normal user even from an admin terminal.
+function Open-App($name) {
+    $entry = Get-StartApps | Where-Object { $_.Name -eq $name } | Select-Object -First 1
+    if (-not $entry) { return $false }
+    Start-Process explorer.exe "shell:AppsFolder\$($entry.AppID)"
+    return $true
+}
+
+function Show-SyncGuide {
+    Write-Step 'Accounts and sync (sign in once per PC)'
+    Write-Host '    For each app: Enter = open it, S = skip. No passwords are read or saved by this script.'
+    if (Get-Command gh -ErrorAction SilentlyContinue) {
+        gh auth status *> $null
+        if ($LASTEXITCODE -eq 0) { Write-Ok 'GitHub CLI: signed in' }
+        elseif ((Read-Host "`n    GitHub CLI: sign in [Enter/S]").Trim() -notmatch '^s') { gh auth login --web --git-protocol https }
+    }
+    $steps = @(@{ App = 'Visual Studio Code'; Do = 'Accounts icon > Backup and Sync Settings (GitHub account)' })
+    foreach ($b in $Browsers) { $steps += @{ App = $b.StartName; Do = $b.Sync } }
+    $steps += @{ App = 'Tailscale'; Do = 'tray icon > Log in' }
+    $steps += @{ App = 'Bitwarden'; Do = 'log in, and turn on two-step login in the web vault' }
+    $installed = @(Get-StartApps | ForEach-Object { $_.Name })
+    foreach ($step in $steps) {
+        if ($installed -notcontains $step.App) { Write-Host "    not installed: $($step.App)" -ForegroundColor DarkGray; continue }
+        Write-Host "`n    $($step.App): $($step.Do)"
+        if ((Read-Host '    Open it? [Enter/S]').Trim() -notmatch '^s') { [void](Open-App $step.App) }
+    }
+    Write-Host "`n    Terminal settings sync through this repo: Export on one PC and push, then run setup on the other."
 }
 
 # Installed system-wide, not just per-user: an elevated (admin) Windows Terminal cannot see
@@ -237,9 +331,11 @@ function Install-Node {
     Write-Ok 'Node LTS set as default'
 }
 
-# Order matters: later components need the apps from the first one.
+# Order matters: later components need the apps component. Browser is first so its question comes up front.
 $Components = @(
-    @{ Key = 'apps';     Name = 'Apps (PowerShell 7, Terminal, oh-my-posh, git, fzf, fnm, zoxide, gh, lazygit, delta, rg, fd, bat)'; Run = ${function:Install-Apps} }
+    @{ Key = 'browser';  Name = 'Main browser (choose Edge, Firefox or Dia)';          Run = ${function:Install-Browser} }
+    @{ Key = 'apps';     Name = 'Apps (PowerShell 7, Terminal, VS Code, oh-my-posh, git, fzf, fnm, zoxide, gh, lazygit, delta, rg, fd, bat)'; Run = ${function:Install-Apps} }
+    @{ Key = 'extras';   Name = 'Optional apps (asks: Tailscale, Bitwarden)';           Run = ${function:Install-Extras} }
     @{ Key = 'font';     Name = 'JetBrainsMono Nerd Font (system-wide)';               Run = ${function:Install-NerdFont} }
     @{ Key = 'modules';  Name = 'PowerShell modules (Terminal-Icons, PSFzf)';          Run = ${function:Install-PSModules} }
     @{ Key = 'profiles'; Name = 'PowerShell profiles + oh-my-posh theme';              Run = ${function:Install-Profiles} }
@@ -260,7 +356,7 @@ function Invoke-Components($selected) {
 
   Next steps:
     1. Close ALL Windows Terminal windows (check Task Manager) and reopen it.
-    2. Run `gh auth login` to sign in to GitHub.
+    2. Use menu option 5 to sign in and turn on sync.
     3. Reload VS Code if it was open.
 '@
 }
@@ -318,14 +414,14 @@ function Show-ComponentPicker {
         for ($i = 0; $i -lt $Components.Count; $i++) {
             $c = $Components[$i]
             if ($on[$c.Key]) { $mark = '[x]'; $color = 'Green' } else { $mark = '[ ]'; $color = 'DarkGray' }
-            Write-Host ("   {0}  {1} {2}" -f ($i + 1), $mark, $c.Name) -ForegroundColor $color
+            Write-Host ("  {0,2}  {1} {2}" -f ($i + 1), $mark, $c.Name) -ForegroundColor $color
         }
         Write-Host ''
         Write-Host '   [A] Select all   [N] Select none   [I] Install selected   [0] Back' -ForegroundColor Cyan
         Write-Host ''
         $choice = (Read-Host '  Choice').Trim().ToUpper()
         switch -Regex ($choice) {
-            '^[1-9]$' { $idx = [int]$choice - 1; if ($idx -lt $Components.Count) { $k = $Components[$idx].Key; $on[$k] = -not $on[$k] } }
+            '^[1-9]\d?$' { $idx = [int]$choice - 1; if ($idx -lt $Components.Count) { $k = $Components[$idx].Key; $on[$k] = -not $on[$k] } }
             '^A$'     { foreach ($c in $Components) { $on[$c.Key] = $true } }
             '^N$'     { foreach ($c in $Components) { $on[$c.Key] = $false } }
             '^I$'     {
@@ -345,17 +441,19 @@ function Show-Menu {
         Write-Host '   [2] Choose components' -ForegroundColor White
         Write-Host "   [3] Save this PC's configs (export to config folder)" -ForegroundColor White
         Write-Host '   [4] Open the GitHub page' -ForegroundColor White
+        Write-Host '   [5] Accounts and sync (opens each app so you can sign in)' -ForegroundColor White
         Write-Host '   [0] Exit' -ForegroundColor White
         Write-Host ''
         Write-Host '  ------------------------------------------------------------' -ForegroundColor DarkGray
         Write-Host '   Safe to re-run: installed apps are skipped, replaced' -ForegroundColor DarkGray
         Write-Host '   configs are backed up with a timestamp.' -ForegroundColor DarkGray
         Write-Host ''
-        switch ((Read-Host '  Choose a menu option [1,2,3,4,0]').Trim()) {
+        switch ((Read-Host '  Choose a menu option [1,2,3,4,5,0]').Trim()) {
             '1' { Show-Header; Invoke-Components $Components; Wait-Key }
             '2' { Show-ComponentPicker }
             '3' { Show-Header; Export-Configs; Wait-Key }
             '4' { Start-Process $RepoUrl }
+            '5' { Show-Header; Show-SyncGuide; Wait-Key }
             '0' { return }
         }
     }
