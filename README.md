@@ -53,7 +53,10 @@ Yes.
 - Apps that are already installed are skipped.
 - Any config file it replaces is backed up next to the original first, as `name.<date-time>.bak`.
 
-**Heads-up:** Windows Terminal settings and the PowerShell profiles are replaced, not merged. If you
+Your Windows Terminal starting folders are kept if they exist on this PC. They are never copied from the
+repo or saved by Export, because folders like `D:\Projects` differ between PCs.
+
+**Heads-up:** Other Windows Terminal settings and the PowerShell profiles are replaced, not merged. If you
 already customized them, choose components with option **2** and leave those unticked, or copy what you
 need back from the `.bak` file afterwards.
 

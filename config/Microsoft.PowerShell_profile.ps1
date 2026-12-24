@@ -1,10 +1,15 @@
 # Prompt: oh-my-posh with a local theme file (faster than fetching from GitHub each start)
-oh-my-posh init pwsh --config "$PSScriptRoot\forest.omp.json" | Invoke-Expression
+if (Get-Command oh-my-posh -ErrorAction SilentlyContinue) {
+    oh-my-posh init pwsh --config "$PSScriptRoot\forest.omp.json" | Invoke-Expression
+}
 
-Import-Module -Name Terminal-Icons # Icons when listing directories
+Import-Module -Name Terminal-Icons -ErrorAction SilentlyContinue # Icons when listing directories
 Import-Module -Name PSReadLine # typeahead predictions and whatnot
-Import-Module -Name PSFzf # Alt+T file search, Ctrl+R history search (Ctrl+T is Terminal's new tab)
-Set-PsFzfOption -PSReadlineChordProvider 'Alt+t' -PSReadlineChordReverseHistory 'Ctrl+r'
+# Alt+T file search, Ctrl+R history search (Ctrl+T is Terminal's new tab)
+if ((Get-Command fzf -ErrorAction SilentlyContinue) -and (Get-Module -ListAvailable PSFzf)) {
+    Import-Module -Name PSFzf
+    Set-PsFzfOption -PSReadlineChordProvider 'Alt+t' -PSReadlineChordReverseHistory 'Ctrl+r'
+}
 
 # Advanced completion features (arrow up and down after having started typing)
 Set-PSReadLineOption -HistorySearchCursorMovesToEnd

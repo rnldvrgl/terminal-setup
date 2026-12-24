@@ -177,7 +177,6 @@
                 "name": "PowerShell",
                 "opacity": 75,
                 "source": "Windows.Terminal.PowershellCore",
-                "startingDirectory": "D:\\Projects",
                 "useAcrylic": true
             },
             {

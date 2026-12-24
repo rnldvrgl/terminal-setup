@@ -94,6 +94,10 @@ function Install-Apps {
         if ($LASTEXITCODE -eq 0) { Write-Ok "already installed: $($app.Name)"; continue }
         Write-Host "    installing: $($app.Name) ..."
         winget install -e --id $app.Id --silent --accept-source-agreements --accept-package-agreements *> $null
+        # 0x8A15007D: winget refuses per-user portable apps from an admin terminal, so install for all users instead
+        if ($LASTEXITCODE -eq -1978335107) {
+            winget install -e --id $app.Id --scope machine --silent --accept-source-agreements --accept-package-agreements *> $null
+        }
         if ($LASTEXITCODE -eq 0) { Write-Ok "installed: $($app.Name)" }
         else { Write-Warn2 "FAILED: $($app.Name) (exit $LASTEXITCODE)"; $script:failed += $app.Name }
     }
@@ -150,9 +154,39 @@ function Install-Profiles {
     }
 }
 
+# startingDirectory is specific to one PC (a missing folder gives error 0x8007010b), so it is never shipped or exported.
+function Remove-StartingDirectory([string]$json) {
+    $prop = '"startingDirectory"\s*:\s*(?:null|"(?:[^"\\]|\\.)*")'
+    $json = [regex]::Replace($json, ",\s*$prop", '')
+    return [regex]::Replace($json, "$prop\s*,?\s*", '')
+}
+
+# Returns the repo settings plus any valid per-profile starting folders already set on this PC.
+function Merge-StartingDirectory([string]$json, [string]$currentFile) {
+    $json = Remove-StartingDirectory $json
+    if (-not (Test-Path $currentFile)) { return $json }
+    try { $current = [IO.File]::ReadAllText($currentFile) | ConvertFrom-Json -ErrorAction Stop }
+    catch { Write-Warn2 'could not read current settings, starting folders not carried over'; return $json }
+    foreach ($p in @($current.profiles.list)) {
+        if (-not $p.guid -or -not $p.startingDirectory) { continue }
+        $path = [Environment]::ExpandEnvironmentVariables($p.startingDirectory)
+        if (-not (Test-Path -LiteralPath $path -PathType Container -ErrorAction SilentlyContinue)) {
+            Write-Warn2 "dropped missing starting folder: $($p.startingDirectory)"; continue
+        }
+        $guidProp = "`"guid`": `"$($p.guid)`""
+        $value = ConvertTo-Json ([string]$p.startingDirectory)
+        $json = $json.Replace($guidProp, "`"startingDirectory`": $value,`n                $guidProp")
+    }
+    return $json
+}
+
 function Install-TerminalSettings {
     Write-Step 'Applying Windows Terminal settings'
-    Copy-WithBackup (Join-Path $ConfigDir 'windows-terminal-settings.json') $TerminalSettings
+    $json = [IO.File]::ReadAllText((Join-Path $ConfigDir 'windows-terminal-settings.json'))
+    $merged = Join-Path $env:TEMP "terminal-settings-$PID.json"
+    [IO.File]::WriteAllText($merged, (Merge-StartingDirectory $json $TerminalSettings), (New-Object System.Text.UTF8Encoding($false)))
+    Copy-WithBackup $merged $TerminalSettings
+    Remove-Item $merged -Force -ErrorAction SilentlyContinue
 }
 
 function Install-VSCodeSettings {
@@ -183,12 +217,14 @@ function Install-VSCodeSettings {
 function Install-GitConfig {
     Write-Step 'Configuring git (delta diffs, identity)'
     if (-not (Get-Command git -ErrorAction SilentlyContinue)) { Write-Warn2 'git not found (install Apps first), skipped'; $script:failed += 'git config'; return }
-    git config --global core.pager delta
-    git config --global interactive.diffFilter 'delta --color-only'
-    git config --global delta.navigate true
     git config --global merge.conflictStyle zdiff3
     git config --global init.defaultBranch main
-    Write-Ok 'delta set as diff pager'
+    if (Get-Command delta -ErrorAction SilentlyContinue) {
+        git config --global core.pager delta
+        git config --global interactive.diffFilter 'delta --color-only'
+        git config --global delta.navigate true
+        Write-Ok 'delta set as diff pager'
+    } else { Write-Warn2 'delta not found (install Apps first), pager left unchanged'; $script:failed += 'delta pager' }
     if (-not (git config --global user.name))  { $n = Read-Host '    git user.name (Enter to skip)';  if ($n) { git config --global user.name $n } }
     if (-not (git config --global user.email)) { $e = Read-Host '    git user.email (Enter to skip)'; if ($e) { git config --global user.email $e } }
 }
@@ -239,8 +275,9 @@ function Export-Configs {
         else { Write-Warn2 "missing: $f" }
     }
     if (Test-Path $TerminalSettings) {
-        Copy-Item $TerminalSettings (Join-Path $ConfigDir 'windows-terminal-settings.json') -Force
-        Write-Ok 'windows-terminal-settings.json'
+        $json = Remove-StartingDirectory ([IO.File]::ReadAllText($TerminalSettings))
+        [IO.File]::WriteAllText((Join-Path $ConfigDir 'windows-terminal-settings.json'), $json, (New-Object System.Text.UTF8Encoding($false)))
+        Write-Ok 'windows-terminal-settings.json (without starting folders)'
     }
     if (Test-Path $VSCodeSettings) {
         $lines = [IO.File]::ReadAllLines($VSCodeSettings) | Where-Object { $_ -match '^\s*"terminal\.integrated\.[^"]+"\s*:.*,?\s*$' }
