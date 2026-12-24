@@ -13,7 +13,9 @@
     Write-Host '  Downloading terminal-setup from GitHub...' -ForegroundColor Cyan
     try {
         Invoke-WebRequest 'https://github.com/rnldvrgl/terminal-setup/archive/refs/heads/main.zip' -OutFile $zip -UseBasicParsing
-        Expand-Archive -Path $zip -DestinationPath $dir -Force
+        # .NET directly: Expand-Archive breaks when 5.1 inherits PowerShell 7 module paths
+        Add-Type -AssemblyName System.IO.Compression.FileSystem
+        [IO.Compression.ZipFile]::ExtractToDirectory($zip, $dir)
     } catch {
         Write-Host "  Download failed: $($_.Exception.Message)" -ForegroundColor Red
         Write-Host '  Check your internet connection, or download the ZIP manually from https://github.com/rnldvrgl/terminal-setup' -ForegroundColor Yellow
